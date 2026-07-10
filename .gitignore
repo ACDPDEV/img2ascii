@@ -1,1 +1,15 @@
 target/
+
+# animate/ build artifacts and generated files
+animate/.atl/
+animate/PokemonIdk/
+animate/arcadeleft.png
+animate/arcaderight.png
+animate/arceus.gif
+animate/arceus/
+animate/frame_001.h
+animate/idk.gif
+animate/img2ascii-linux
+animate/img2ascii-windows.exe
+animate/rayquaza.gif
+animate/rayquaza/
