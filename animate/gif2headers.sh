@@ -1,7 +1,7 @@
 #!/bin/bash
 # gif2headers.sh - Extract frames from GIF and convert to C++ headers
-# Usage: ./gif2headers.sh <input.gif> [frames_to_extract] [output_base_name] [width] [height] [--single-file]
-# Example: ./gif2headers.sh animation.gif 10 my_anim 80 60 --single-file
+# Usage: ./gif2headers.sh <input.gif> [frames_to_extract] [output_base_name] [width] [height] [--single-file] [--bg COLOR]
+# Example: ./gif2headers.sh animation.gif 10 my_anim 80 60 --single-file --bg "#1a1a2e"
 
 set -euo pipefail
 
@@ -26,12 +26,38 @@ BASE_NAME="${3:-}"
 WIDTH="${4:-55}"
 HEIGHT="${5:-55}"
 SINGLE_FILE="${6:-}"
+BG_COLOR=""
+
+# Parse remaining flags
+shift 6 2>/dev/null || true
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --bg)
+            BG_COLOR="$2"
+            shift 2
+            ;;
+        --single-file)
+            SINGLE_FILE="--single-file"
+            shift
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+# Also handle --single-file in positional arg 6
+if [[ "$SINGLE_FILE" == "--single-file" ]]; then
+    SINGLE_FILE="--single-file"
+fi
 
 if [[ -z "$INPUT_GIF" ]]; then
-    echo "Usage: $0 <input.gif> [frames_to_extract] [output_base_name] [width] [height] [--single-file]"
-    echo "Example: $0 animation.gif 10 my_anim 80 60 --single-file"
+    echo "Usage: $0 <input.gif> [frames_to_extract] [output_base_name] [width] [height] [--single-file] [--bg COLOR]"
+    echo "Example: $0 animation.gif 10 my_anim 80 60 --single-file --bg '#1a1a2e'"
     echo "Defaults: frames=10, base_name=input_filename, width=55, height=55"
-    echo "Options: --single-file      Combine all headers into one file instead of multiple"
+    echo "Options:"
+    echo "  --single-file      Combine all headers into one file instead of multiple"
+    echo "  --bg COLOR         Background color for transparent pixels (hex: #FF0000 or RGB: 255,0,0)"
     exit 1
 fi
 
@@ -68,6 +94,7 @@ echo "Frames:         $FRAMES"
 echo "Base name:      $BASE_NAME"
 echo "Width:          $WIDTH"
 echo "Height:         $HEIGHT"
+echo "Background:     ${BG_COLOR:-<none>}"
 echo "Single file:    $SINGLE_FILE_MODE"
 echo "Frames dir:     $FRAMES_DIR"
 echo "Output dir:     $OUTPUT_DIR"
@@ -116,7 +143,11 @@ for i in "${!frame_files[@]}"; do
     
     echo "  Processing frame $idx: $(basename "$frame_file") -> ${header_name}.h"
     
-    "$IMG2ASCII" "$frame_file" --name "$header_name" --width "$WIDTH" --height "$HEIGHT"
+    BG_ARG=""
+    if [[ -n "$BG_COLOR" ]]; then
+        BG_ARG="--bg $BG_COLOR"
+    fi
+    "$IMG2ASCII" "$frame_file" --name "$header_name" --width "$WIDTH" --height "$HEIGHT" $BG_ARG
     
     # Move generated header to output directory
     if [[ -f "${header_name}.h" ]]; then
