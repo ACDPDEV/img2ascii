@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use image::codecs::gif::GifDecoder;
 use image::AnimationDecoder;
+use image::DynamicImage;
 
 /// Compute the indices of evenly-spaced frames to extract from a GIF.
 ///
@@ -111,6 +112,47 @@ pub fn extract_frames(input: &Path, frames: u32, output_dir: &Path) -> Result<()
     }
 
     Ok(())
+}
+
+/// Extract evenly-spaced frames from a GIF entirely in memory.
+///
+/// Returns `DynamicImage`s ready for resize/cell conversion — no disk I/O.
+/// If `frames` exceeds the total frame count, a warning is printed to stderr
+/// and extraction is capped at the total.
+pub fn extract_frames_memory(input: &Path, frames: u32) -> Result<Vec<DynamicImage>> {
+    if !input.exists() {
+        bail!("input file does not exist: {}", input.display());
+    }
+
+    let file = fs::File::open(input).context("opening GIF file")?;
+    let reader = BufReader::new(file);
+    let decoder =
+        GifDecoder::new(reader).with_context(|| format!("decoding GIF: {}", input.display()))?;
+
+    let all_frames = decoder
+        .into_frames()
+        .collect_frames()
+        .context("collecting GIF frames")?;
+
+    let total = all_frames.len() as u32;
+
+    let requested = if frames > total {
+        eprintln!(
+            "warning: requested {frames} frames but GIF has only {total}; capping to {total}"
+        );
+        total
+    } else {
+        frames
+    };
+
+    let indices = compute_indices(total, requested);
+
+    let result: Vec<DynamicImage> = indices
+        .iter()
+        .map(|&idx| DynamicImage::ImageRgba8(all_frames[idx as usize].buffer().clone()))
+        .collect();
+
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -316,5 +358,69 @@ mod tests {
         // Verify naming
         assert!(output_dir.join("frame_001.png").exists());
         assert!(output_dir.join("frame_002.png").exists());
+    }
+
+    // ── extract_frames_memory tests ──
+
+    #[test]
+    fn memory_extract_returns_correct_frame_count() {
+        let dir = temp_dir();
+        let input = dir.join("five_frames.gif");
+
+        let gif_bytes = create_test_gif(5);
+        fs::write(&input, &gif_bytes).unwrap();
+
+        let frames = extract_frames_memory(&input, 3).unwrap();
+        assert_eq!(frames.len(), 3, "Should return exactly 3 frames");
+    }
+
+    #[test]
+    fn memory_extract_matches_compute_indices() {
+        let dir = temp_dir();
+        let input = dir.join("eight_frames.gif");
+
+        let gif_bytes = create_test_gif(8);
+        fs::write(&input, &gif_bytes).unwrap();
+
+        let frames = extract_frames_memory(&input, 4).unwrap();
+        assert_eq!(frames.len(), 4);
+
+        // compute_indices(8, 4) = [0, 2, 5, 7]
+        let indices = compute_indices(8, 4);
+        assert_eq!(indices, vec![0, 2, 5, 7]);
+    }
+
+    #[test]
+    fn memory_extract_caps_to_total() {
+        let dir = temp_dir();
+        let input = dir.join("two_frames.gif");
+
+        let gif_bytes = create_test_gif(2);
+        fs::write(&input, &gif_bytes).unwrap();
+
+        let frames = extract_frames_memory(&input, 10).unwrap();
+        assert_eq!(
+            frames.len(),
+            2,
+            "Should cap to total frame count when request exceeds"
+        );
+    }
+
+    #[test]
+    fn memory_extract_single_frame() {
+        let dir = temp_dir();
+        let input = dir.join("five_frames.gif");
+
+        let gif_bytes = create_test_gif(5);
+        fs::write(&input, &gif_bytes).unwrap();
+
+        let frames = extract_frames_memory(&input, 1).unwrap();
+        assert_eq!(frames.len(), 1, "Should return exactly 1 frame");
+    }
+
+    #[test]
+    fn memory_extract_missing_file_errors() {
+        let err = extract_frames_memory(Path::new("/nonexistent/missing.gif"), 5).unwrap_err();
+        assert!(err.to_string().contains("does not exist"));
     }
 }

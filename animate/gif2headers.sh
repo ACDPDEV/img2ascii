@@ -3,6 +3,8 @@
 # Usage: ./gif2headers.sh <input.gif> [frames_to_extract] [output_base_name] [width] [height] [--single-file] [--bg COLOR]
 # Example: ./gif2headers.sh animation.gif 10 my_anim 80 60 --single-file --bg "#1a1a2e"
 
+echo "DEPRECATED: use 'img2ascii gif2headers' instead" >&2
+
 set -euo pipefail
 
 # Detect OS and pick binary

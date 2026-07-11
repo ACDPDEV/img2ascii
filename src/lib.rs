@@ -6,7 +6,7 @@ pub mod tui;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::schemas::{Rgb, TargetOs};
@@ -127,6 +127,36 @@ pub enum Commands {
         #[arg(short, long, value_delimiter = ',')]
         sprites: Vec<String>,
     },
+    /// Convert GIF frames to C++ header files (replaces gif2headers.sh)
+    Gif2Headers {
+        /// Input GIF file path
+        #[arg(short, long)]
+        input: PathBuf,
+
+        /// Number of frames to extract (default: 10)
+        #[arg(short, long, default_value_t = 10)]
+        frames: u32,
+
+        /// Output base name (default: input filename stem)
+        #[arg(short, long)]
+        name: Option<String>,
+
+        /// Maximum width in characters (default: native)
+        #[arg(long)]
+        width: Option<u32>,
+
+        /// Maximum height in characters (default: native)
+        #[arg(long)]
+        height: Option<u32>,
+
+        /// Background color for transparent pixels (hex: #FF0000 or RGB: 255,0,0)
+        #[arg(long, value_parser = parse_color)]
+        bg: Option<Rgb>,
+
+        /// Combine all headers into a single .h file
+        #[arg(long)]
+        single_file: bool,
+    },
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq)]
@@ -181,5 +211,82 @@ pub fn run_gif(input: PathBuf, frames: u32, output_dir: PathBuf) -> Result<()> {
 pub fn run_barrel(name: String, sprites: Vec<String>) -> Result<()> {
     let sprite_refs: Vec<&str> = sprites.iter().map(|s| s.as_str()).collect();
     file::cpp_write_barrel(&name, &sprite_refs)?;
+    Ok(())
+}
+
+/// Convert GIF frames to C++ header files.
+///
+/// Pipeline: decode GIF → extract N frames in memory → resize → convert to
+/// Cell grids → render ANSI lines → emit C++ header(s).
+///
+/// In `single_file` mode, one `.h` file with shared preamble + multiple
+/// inline variables (zero-padded names). Otherwise, individual `.h` files
+/// per frame + a barrel header.
+pub fn run_gif2headers(
+    input: PathBuf,
+    frames: u32,
+    name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    bg_color: Option<Rgb>,
+    single_file: bool,
+) -> Result<()> {
+    let base_name = name.unwrap_or_else(|| {
+        input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output")
+            .to_string()
+    });
+
+    // Step 1: Extract frames in memory
+    let dynamic_frames = img::extract_frames_memory(&input, frames)?;
+
+    if dynamic_frames.is_empty() {
+        anyhow::bail!("no frames extracted from {}", input.display());
+    }
+
+    // Step 2: Process each frame
+    let mut frame_variables: Vec<(String, Vec<String>)> = Vec::with_capacity(dynamic_frames.len());
+
+    for (i, frame) in dynamic_frames.iter().enumerate() {
+        let resized = img::resize_image(frame.clone(), width, height);
+        let rows = img::image_to_color_cells(resized);
+        let lines = file::render_ansi_lines(&rows, bg_color);
+        let var_name = format!("{}{:02}", base_name, i);
+        frame_variables.push((var_name, lines));
+    }
+
+    // Step 3: Write output
+    if single_file {
+        let content =
+            file::generate_single_file_header(&base_name, &frame_variables, bg_color);
+        let out_path = format!("{}.h", base_name);
+        std::fs::write(&out_path, content)
+            .with_context(|| format!("writing single file header to {}", out_path))?;
+        eprintln!("Created single-file header: {}", out_path);
+    } else {
+        // Multi-file mode: individual .h per frame + barrel
+        let mut sprite_names: Vec<String> = Vec::with_capacity(frame_variables.len());
+
+        for (var_name, lines) in &frame_variables {
+            let content = file::generate_header_string(var_name, lines);
+            let out_path = format!("{}.h", var_name);
+            std::fs::write(&out_path, content)
+                .with_context(|| format!("writing header to {}", out_path))?;
+            sprite_names.push(var_name.clone());
+        }
+
+        // Write barrel header
+        let barrel_name = format!("{}_barrel", base_name);
+        let sprite_refs: Vec<&str> = sprite_names.iter().map(|s| s.as_str()).collect();
+        file::cpp_write_barrel(&barrel_name, &sprite_refs)?;
+        eprintln!(
+            "Created {} frame headers + {}.h barrel",
+            sprite_names.len(),
+            barrel_name
+        );
+    }
+
     Ok(())
 }

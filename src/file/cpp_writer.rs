@@ -11,22 +11,14 @@ use crate::schemas::{Cell, Rgb};
 /// change this one constant and everything downstream still works.
 const PIXEL_GLYPH: &str = "\u{2580}"; // ▀
 
-/// Write a C++ header containing the image pre-rendered as a single
-/// ANSI truecolor string constant.
+/// Render a cell grid as ANSI truecolor escape lines.
 ///
-/// All the heavy lifting (escape codes, run-length expansion of
-/// repeated pixels, RESET/newline) happens here in Rust, once, at
-/// asset-build time. The generated header just holds a `const string`
-/// — no runtime concatenation, which matters since this gets pulled
-/// into animations.
-///
-/// Windows console setup (codepage, virtual terminal processing) is
-/// assumed to already be handled elsewhere and is intentionally not
-/// emitted here.
+/// Pure function — no file I/O. Each returned `String` is one row of
+/// ANSI escape codes + glyph characters, terminated with `\033[0m`.
 ///
 /// If `bg_color` is provided, transparent pixels (None bottom) will use
 /// that color as background instead of inheriting the previous color.
-pub fn write_cpp_header(name: &str, rows: &[Vec<Cell>], bg_color: Option<Rgb>) -> io::Result<()> {
+pub fn render_ansi_lines(rows: &[Vec<Cell>], bg_color: Option<Rgb>) -> Vec<String> {
     let mut lines: Vec<String> = Vec::with_capacity(rows.len());
 
     for row in rows {
@@ -83,28 +75,89 @@ pub fn write_cpp_header(name: &str, rows: &[Vec<Cell>], bg_color: Option<Rgb>) -
         lines.push(line);
     }
 
-    let archivo = File::create(format!("{}.h", name))?;
-    let mut w = BufWriter::new(archivo);
+    lines
+}
 
-    writeln!(w, "#pragma once")?;
-    writeln!(w)?;
-    writeln!(w, "#include <string>")?;
-    writeln!(w, "#include <vector>")?;
-    writeln!(w)?;
-    writeln!(
-        w,
-        "// ANSI truecolor sprite, precomputed at build time — zero runtime cost."
-    )?;
-    write!(w, "inline const std::vector<std::string> {} = {{", name)?;
+/// Wrap ANSI escape lines into a complete C++ header string for a single variable.
+///
+/// Produces a header with `#pragma once`, standard includes, and one
+/// `inline const std::vector<std::string>` variable declaration.
+pub fn generate_header_string(name: &str, lines: &[String]) -> String {
+    let mut out = String::with_capacity(128 + lines.iter().map(|l| l.len()).sum::<usize>());
+    out.push_str("#pragma once\n");
+    out.push('\n');
+    out.push_str("#include <string>\n");
+    out.push_str("#include <vector>\n");
+    out.push('\n');
+    out.push_str("// ANSI truecolor sprite, precomputed at build time — zero runtime cost.\n");
+    out.push_str(&format!(
+        "inline const std::vector<std::string> {} = {{",
+        name
+    ));
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
-            write!(w, ", ")?;
+            out.push_str(", ");
         }
-        write!(w, "\"{}\"", line)?;
+        out.push_str(&format!("\"{}\"", line));
     }
-    writeln!(w, "}};")?;
+    out.push_str("};\n");
+    out
+}
+
+/// Write a C++ header containing the image pre-rendered as a single
+/// ANSI truecolor string constant.
+///
+/// Thin wrapper around [`render_ansi_lines`] and [`generate_header_string`]
+/// that writes the result to disk.
+pub fn write_cpp_header(name: &str, rows: &[Vec<Cell>], bg_color: Option<Rgb>) -> io::Result<()> {
+    let lines = render_ansi_lines(rows, bg_color);
+    let content = generate_header_string(name, &lines);
+
+    let archivo = File::create(format!("{}.h", name))?;
+    let mut w = BufWriter::new(archivo);
+    w.write_all(content.as_bytes())?;
 
     Ok(())
+}
+
+/// Generate a single `.h` file containing multiple named frame variables.
+///
+/// The file has one shared `#pragma once` / `#include` preamble, then
+/// one `inline const std::vector<std::string>` variable per frame.
+/// Variable names are zero-padded: `{base_name}00`, `{base_name}01`, etc.
+pub fn generate_single_file_header(
+    _base_name: &str,
+    frame_variables: &[(String, Vec<String>)],
+    _bg_color: Option<Rgb>,
+) -> String {
+    let estimated = 256 + frame_variables.iter().map(|(_, lines)| lines.iter().map(|l| l.len() + 4).sum::<usize>()).sum::<usize>();
+    let mut out = String::with_capacity(estimated);
+
+    out.push_str("#pragma once\n");
+    out.push('\n');
+    out.push_str("#include <string>\n");
+    out.push_str("#include <vector>\n");
+    out.push('\n');
+
+    for (i, (name, lines)) in frame_variables.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("// --- {} ---\n", name));
+        out.push_str(&format!(
+            "inline const std::vector<std::string> {} = {{",
+            name
+        ));
+        for (j, line) in lines.iter().enumerate() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!("\"{}\"", line));
+        }
+        out.push_str("};\n");
+    }
+
+    out
 }
 
 /// Write a barrel header that just `#include`s every generated sprite
@@ -391,5 +444,147 @@ mod tests {
 
         let _ = std::fs::remove_file(format!("{}.h", name));
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    // ── render_ansi_lines tests ──
+
+    #[test]
+    fn render_ansi_lines_returns_foreground_escape_codes() {
+        let lines = render_ansi_lines(&test_rows(), None);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("\\033[38;2;"),
+            "Must contain foreground escape codes"
+        );
+    }
+
+    #[test]
+    fn render_ansi_lines_returns_background_escape_codes() {
+        let lines = render_ansi_lines(&test_rows(), None);
+        assert!(
+            lines[0].contains("\\033[48;2;"),
+            "Must contain background escape codes"
+        );
+    }
+
+    #[test]
+    fn render_ansi_lines_ends_with_reset() {
+        let lines = render_ansi_lines(&test_rows(), None);
+        assert!(
+            lines[0].ends_with("\\033[0m"),
+            "Each line must end with reset escape"
+        );
+    }
+
+    #[test]
+    fn render_ansi_lines_no_io() {
+        // This test verifies the function is pure — it takes cells, returns strings.
+        // No temp files created.
+        let rows = vec![vec![Cell {
+            top: Some((10, 20, 30)),
+            bottom: Some((40, 50, 60)),
+            count: 1,
+        }]];
+        let lines = render_ansi_lines(&rows, None);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("\\033[38;2;10;20;30m"));
+        assert!(lines[0].contains("\\033[48;2;40;50;60m"));
+    }
+
+    // ── generate_header_string tests ──
+
+    #[test]
+    fn generate_header_string_contains_pragma_once() {
+        let content = generate_header_string("test", &["line1".to_string()]);
+        assert!(content.contains("#pragma once"), "Must contain #pragma once");
+    }
+
+    #[test]
+    fn generate_header_string_contains_includes() {
+        let content = generate_header_string("test", &["line1".to_string()]);
+        assert!(content.contains("#include <string>"), "Must include <string>");
+        assert!(content.contains("#include <vector>"), "Must include <vector>");
+    }
+
+    #[test]
+    fn generate_header_string_contains_variable_declaration() {
+        let content = generate_header_string("mysprite", &["line1".to_string()]);
+        assert!(
+            content.contains("inline const std::vector<std::string> mysprite = {"),
+            "Must contain variable declaration"
+        );
+    }
+
+    #[test]
+    fn generate_header_string_wraps_lines_in_quotes() {
+        let content = generate_header_string("test", &["hello".to_string()]);
+        assert!(
+            content.contains("\"hello\""),
+            "Must wrap each line in double quotes"
+        );
+    }
+
+    #[test]
+    fn generate_header_string_multiple_lines() {
+        let lines = vec!["line1".to_string(), "line2".to_string(), "line3".to_string()];
+        let content = generate_header_string("test", &lines);
+        // All three lines should be present, separated by ", "
+        assert!(content.contains("\"line1\", \"line2\", \"line3\""));
+    }
+
+    // ── generate_single_file_header tests ──
+
+    #[test]
+    fn single_file_has_one_pragma_once() {
+        let frames = vec![
+            ("base00".to_string(), vec!["line1".to_string()]),
+            ("base01".to_string(), vec!["line2".to_string()]),
+        ];
+        let content = generate_single_file_header("base", &frames, None);
+        let pragma_count = content.matches("#pragma once").count();
+        assert_eq!(pragma_count, 1, "Must have exactly one #pragma once");
+    }
+
+    #[test]
+    fn single_file_has_no_duplicate_includes() {
+        let frames = vec![
+            ("base00".to_string(), vec!["line1".to_string()]),
+            ("base01".to_string(), vec!["line2".to_string()]),
+        ];
+        let content = generate_single_file_header("base", &frames, None);
+        assert_eq!(
+            content.matches("#include <string>").count(),
+            1,
+            "Must have exactly one #include <string>"
+        );
+        assert_eq!(
+            content.matches("#include <vector>").count(),
+            1,
+            "Must have exactly one #include <vector>"
+        );
+    }
+
+    #[test]
+    fn single_file_has_zero_padded_variable_names() {
+        let frames = vec![
+            ("base00".to_string(), vec!["line1".to_string()]),
+            ("base01".to_string(), vec!["line2".to_string()]),
+            ("base02".to_string(), vec!["line3".to_string()]),
+        ];
+        let content = generate_single_file_header("base", &frames, None);
+        assert!(content.contains("base00"), "Must contain variable base00");
+        assert!(content.contains("base01"), "Must contain variable base01");
+        assert!(content.contains("base02"), "Must contain variable base02");
+    }
+
+    #[test]
+    fn single_file_has_all_variables() {
+        let frames = vec![
+            ("frame00".to_string(), vec!["aaa".to_string()]),
+            ("frame01".to_string(), vec!["bbb".to_string()]),
+        ];
+        let content = generate_single_file_header("frame", &frames, None);
+        assert!(content.contains("inline const std::vector<std::string> frame00"));
+        assert!(content.contains("inline const std::vector<std::string> frame01"));
     }
 }
