@@ -11,6 +11,64 @@ use clap::{Parser, Subcommand};
 
 use crate::schemas::{Rgb, TargetOs};
 
+/// Sanitize a string to be a valid C++ identifier.
+/// Replaces non-alphanumeric/underscore chars with '_', prefixes with '_' if starts with digit.
+fn sanitize_cpp_identifier(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            result.push(c);
+        } else {
+            result.push('_');
+        }
+    }
+    if result.is_empty() {
+        result.push('_');
+    } else if result.chars().next().unwrap().is_ascii_digit() {
+        result.insert(0, '_');
+    }
+    result
+}
+
+/// Sanitize a string to be a safe filename (cross-platform).
+/// Replaces filesystem-forbidden characters with '_'.
+fn sanitize_filename(s: &str) -> String {
+    // Trim leading/trailing spaces and dots (Windows forbids these)
+    let trimmed = s.trim_start_matches(|c: char| c == '.' || c == ' ')
+        .trim_end_matches(|c: char| c == '.' || c == ' ');
+
+    // Windows reserved names: CON, PRN, AUX, NUL, COM1-9, LPT1-9
+    // Check BEFORE replacing chars so CON.txt, PRN.log etc. are caught
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let upper = trimmed.to_uppercase();
+    let is_reserved = RESERVED.iter().any(|&r| upper == r || upper.starts_with(&format!("{}.", r)));
+
+    // Forbidden on Windows: <>:"|?* and control chars 0x00-0x1F
+    // Also replace path separators and backslash
+    const FORBIDDEN: &[char] = &['<', '>', ':', '"', '|', '?', '*', '\\', '/'];
+    let mut result = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        if c.is_control() || FORBIDDEN.contains(&c) {
+            result.push('_');
+        } else {
+            result.push(c);
+        }
+    }
+
+    if is_reserved {
+        result.insert(0, '_');
+    }
+
+    if result.is_empty() {
+        result.push('_');
+    }
+    result
+}
+
 /// Parse a color string as RGB triplet (e.g. "255,128,0") or hex (e.g. "#FF8000" or "FF8000").
 fn parse_color(s: &str) -> anyhow::Result<Rgb> {
     let s = s.trim().trim_start_matches('#');
@@ -134,7 +192,7 @@ pub enum Commands {
         input: PathBuf,
 
         /// Number of frames to extract (default: 10)
-        #[arg(short, long, default_value_t = 10)]
+        #[arg(short, long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
         frames: u32,
 
         /// Output base name (default: input filename stem)
@@ -195,6 +253,9 @@ pub async fn run(
             .unwrap_or("output")
             .to_string()
     });
+    // Sanitize for C++ identifier validity (also safe for filesystem)
+    let header_name = sanitize_cpp_identifier(&header_name);
+    let header_name = sanitize_filename(&header_name);
 
     file::write_cpp_header(&header_name, &rows, bg_color)?;
     draw::print_preview(&rows);
@@ -231,13 +292,29 @@ pub fn run_gif2headers(
     bg_color: Option<Rgb>,
     single_file: bool,
 ) -> Result<()> {
-    let base_name = name.unwrap_or_else(|| {
+    let mut base_name = name.unwrap_or_else(|| {
         input
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("output")
             .to_string()
     });
+    // Windows reserved names: check BEFORE sanitization so CON.txt, PRN.log etc. are caught
+    {
+        const RESERVED: &[&str] = &[
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ];
+        let upper = base_name.to_uppercase();
+        if RESERVED.iter().any(|&r| upper == r || upper.starts_with(&format!("{}.", r))) {
+            base_name.insert(0, '_');
+        }
+    }
+    // Sanitize for C++ identifier validity (also safe for filesystem)
+    let base_name = sanitize_cpp_identifier(&base_name);
+    // Additional filesystem sanitization (reserved names, trailing dots/spaces)
+    let base_name = sanitize_filename(&base_name);
 
     // Step 1: Extract frames in memory
     let dynamic_frames = img::extract_frames_memory(&input, frames)?;
@@ -246,21 +323,39 @@ pub fn run_gif2headers(
         anyhow::bail!("no frames extracted from {}", input.display());
     }
 
-    // Step 2: Process each frame
-    let mut frame_variables: Vec<(String, Vec<String>)> = Vec::with_capacity(dynamic_frames.len());
+    if dynamic_frames.len() < frames as usize {
+        eprintln!(
+            "warning: requested {} frames but got {}",
+            frames,
+            dynamic_frames.len()
+        );
+    }
 
-    for (i, frame) in dynamic_frames.iter().enumerate() {
+    // Step 2: Process each frame
+    let mut frame_variables: Vec<(usize, Vec<String>)> = Vec::with_capacity(dynamic_frames.len());
+
+for (i, frame) in dynamic_frames.iter().enumerate() {
         let resized = img::resize_image(frame.clone(), width, height);
         let rows = img::image_to_color_cells(resized);
         let lines = file::render_ansi_lines(&rows, bg_color);
-        let var_name = format!("{}{:02}", base_name, i);
-        frame_variables.push((var_name, lines));
+        frame_variables.push((i, lines));
     }
+
+    // Calculate dynamic zero-padding width based on frame count (min 2 digits)
+    let frame_count = frame_variables.len();
+    let width = frame_count.to_string().len().max(2);
+
+    // Build final frame_variables with correct zero-padded names
+    let mut final_frame_variables: Vec<(String, Vec<String>)> = Vec::with_capacity(frame_count);
+    for (i, lines) in frame_variables {
+        let var_name = format!("{}{:0width$}", base_name, i, width = width);
+        final_frame_variables.push((var_name, lines));
+    }
+    let frame_variables = final_frame_variables;
 
     // Step 3: Write output
     if single_file {
-        let content =
-            file::generate_single_file_header(&base_name, &frame_variables, bg_color);
+        let content = file::generate_single_file_header(&base_name, &frame_variables);
         let out_path = format!("{}.h", base_name);
         std::fs::write(&out_path, content)
             .with_context(|| format!("writing single file header to {}", out_path))?;

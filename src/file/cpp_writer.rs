@@ -126,9 +126,8 @@ pub fn write_cpp_header(name: &str, rows: &[Vec<Cell>], bg_color: Option<Rgb>) -
 /// one `inline const std::vector<std::string>` variable per frame.
 /// Variable names are zero-padded: `{base_name}00`, `{base_name}01`, etc.
 pub fn generate_single_file_header(
-    _base_name: &str,
+    base_name: &str,
     frame_variables: &[(String, Vec<String>)],
-    _bg_color: Option<Rgb>,
 ) -> String {
     let estimated = 256 + frame_variables.iter().map(|(_, lines)| lines.iter().map(|l| l.len() + 4).sum::<usize>()).sum::<usize>();
     let mut out = String::with_capacity(estimated);
@@ -153,6 +152,23 @@ pub fn generate_single_file_header(
                 out.push_str(", ");
             }
             out.push_str(&format!("\"{}\"", line));
+        }
+        out.push_str("};\n");
+    }
+
+    // Emit a registry vector pointing to all frame vectors for easy iteration
+    if !frame_variables.is_empty() {
+        out.push('\n');
+        out.push_str("// Frame registry — iterate over all frames by index\n");
+        out.push_str(&format!(
+            "inline const std::vector<const std::vector<std::string>*> {}_ALL = {{",
+            base_name
+        ));
+        for (i, (name, _)) in frame_variables.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format!("&{}", name));
         }
         out.push_str("};\n");
     }
@@ -540,7 +556,7 @@ mod tests {
             ("base00".to_string(), vec!["line1".to_string()]),
             ("base01".to_string(), vec!["line2".to_string()]),
         ];
-        let content = generate_single_file_header("base", &frames, None);
+        let content = generate_single_file_header("base", &frames);
         let pragma_count = content.matches("#pragma once").count();
         assert_eq!(pragma_count, 1, "Must have exactly one #pragma once");
     }
@@ -551,7 +567,7 @@ mod tests {
             ("base00".to_string(), vec!["line1".to_string()]),
             ("base01".to_string(), vec!["line2".to_string()]),
         ];
-        let content = generate_single_file_header("base", &frames, None);
+        let content = generate_single_file_header("base", &frames);
         assert_eq!(
             content.matches("#include <string>").count(),
             1,
@@ -571,7 +587,7 @@ mod tests {
             ("base01".to_string(), vec!["line2".to_string()]),
             ("base02".to_string(), vec!["line3".to_string()]),
         ];
-        let content = generate_single_file_header("base", &frames, None);
+        let content = generate_single_file_header("base", &frames);
         assert!(content.contains("base00"), "Must contain variable base00");
         assert!(content.contains("base01"), "Must contain variable base01");
         assert!(content.contains("base02"), "Must contain variable base02");
@@ -583,8 +599,36 @@ mod tests {
             ("frame00".to_string(), vec!["aaa".to_string()]),
             ("frame01".to_string(), vec!["bbb".to_string()]),
         ];
-        let content = generate_single_file_header("frame", &frames, None);
+        let content = generate_single_file_header("frame", &frames);
         assert!(content.contains("inline const std::vector<std::string> frame00"));
         assert!(content.contains("inline const std::vector<std::string> frame01"));
+    }
+
+    #[test]
+    fn single_file_has_frame_registry() {
+        let frames = vec![
+            ("spr00".to_string(), vec!["line1".to_string()]),
+            ("spr01".to_string(), vec!["line2".to_string()]),
+            ("spr02".to_string(), vec!["line3".to_string()]),
+        ];
+        let content = generate_single_file_header("spr", &frames);
+        assert!(
+            content.contains("inline const std::vector<const std::vector<std::string>*> spr_ALL"),
+            "Must contain frame registry vector"
+        );
+        assert!(
+            content.contains("&spr00, &spr01, &spr02"),
+            "Registry must reference all frame variables"
+        );
+    }
+
+    #[test]
+    fn single_file_empty_frames_no_registry() {
+        let frames: Vec<(String, Vec<String>)> = vec![];
+        let content = generate_single_file_header("empty", &frames);
+        assert!(
+            !content.contains("_ALL"),
+            "Empty frames must not emit registry vector"
+        );
     }
 }
